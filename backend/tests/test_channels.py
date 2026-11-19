@@ -377,6 +377,33 @@ class TestChannelBase:
         assert attempts == 3
         assert [call.args[0] for call in sleep.await_args_list] == [1, 2]
 
+    def test_send_with_retry_does_not_retry_non_retryable_errors(self, monkeypatch):
+        bus = MessageBus()
+        ch = DummyChannel(bus)
+        attempts = 0
+        sleep = AsyncMock()
+        monkeypatch.setattr("app.channels.base.asyncio.sleep", sleep)
+
+        def not_retryable(self, exc: Exception) -> bool:
+            return "permanent" not in str(exc)
+
+        monkeypatch.setattr(DummyChannel, "_outbound_is_retryable", not_retryable)
+
+        async def always_fail():
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("permanent payload error")
+
+        try:
+            _run(ch._send_with_retry(always_fail, max_retries=3, log_prefix="[Dummy]"))
+        except RuntimeError as exc:
+            assert "permanent payload error" in str(exc)
+        else:
+            raise AssertionError("expected the non-retryable error to be raised")
+
+        assert attempts == 1
+        sleep.assert_not_awaited()
+
     def test_log_future_error_handles_cancelled_future(self, caplog):
         bus = MessageBus()
         ch = DummyChannel(bus)

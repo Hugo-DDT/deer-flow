@@ -258,12 +258,14 @@ class Channel(ABC):
         """
         prefix = log_prefix or f"[{self.name}]"
         last_exc: Exception | None = None
+        attempts = 0
         for attempt in range(max_retries):
+            attempts = attempt + 1
             try:
                 return await operation()
             except Exception as exc:
                 last_exc = exc
-                if attempt < max_retries - 1:
+                if attempt < max_retries - 1 and self._outbound_is_retryable(exc):
                     delay = self._outbound_retry_delay(attempt, exc)
                     logger.warning(
                         "%s %s failed (attempt %d/%d), retrying in %ss: %s",
@@ -275,11 +277,22 @@ class Channel(ABC):
                         exc,
                     )
                     await asyncio.sleep(delay)
+                    continue
+                break
 
-        logger.error("%s %s failed after %d attempts: %s", prefix, operation_name, max_retries, last_exc)
+        logger.error("%s %s failed after %d attempts: %s", prefix, operation_name, attempts, last_exc)
         if last_exc is None:
             raise RuntimeError(f"{self.name} {operation_name} failed without an exception from any attempt")
         raise last_exc
+
+    def _outbound_is_retryable(self, exc: Exception) -> bool:
+        """Whether *exc* should be retried by ``_send_with_retry``.
+
+        The default is to retry every failure up to ``max_retries``. A
+        provider can return ``False`` for a payload error that will not
+        succeed until the request body changes.
+        """
+        return True
 
     def _outbound_retry_delay(self, attempt: int, exc: Exception) -> float:
         """Seconds to wait before the next attempt.

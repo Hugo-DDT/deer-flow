@@ -624,3 +624,60 @@ async def test_rejected_text_answer_keeps_the_button_usable(card_channel, queue_
         if reservation:
             reservation.release()
         await asyncio.gather(*card_channel._running_card_tasks.values(), return_exceptions=True)
+
+
+def _plain_outbound(text: str) -> OutboundMessage:
+    return OutboundMessage(
+        channel_name="feishu",
+        chat_id="chat-1",
+        thread_id="thread-1",
+        text=text,
+        is_final=False,
+        thread_ts="source-1",
+        metadata={"user_id": "ou-originator"},
+    )
+
+
+def test_markdown_images_without_image_key_become_links():
+    url_card = json.loads(FeishuChannel._build_card_content("See ![sales](https://example.com/chart.png) here"))
+    assert url_card["elements"][0]["content"] == "See [sales](https://example.com/chart.png) here"
+
+    key = "img_v2_041cs7c4-kept"
+    key_card = json.loads(FeishuChannel._build_card_content(f"Kept ![]({key})"))
+    assert key_card["elements"][0]["content"] == f"Kept ![]({key})"
+
+    path_card = json.loads(FeishuChannel._build_card_content("![plot](/mnt/user-data/outputs/fig.png)"))
+    assert path_card["elements"][0]["content"] == "[plot](/mnt/user-data/outputs/fig.png)"
+    assert "![" not in path_card["elements"][0]["content"]
+
+
+def test_html_images_without_image_key_become_links():
+    card = json.loads(FeishuChannel._build_card_content('<img src="https://example.com/a.png" alt="plot">'))
+    assert card["elements"][0]["content"] == "[plot](https://example.com/a.png)"
+
+
+def test_feishu_payload_error_11310_is_not_retryable():
+    channel = FeishuChannel(MessageBus(), {"app_id": "offline-test", "app_secret": "offline-test"})
+    err = RuntimeError("Feishu card update failed: code=230099, msg=Failed to create card content, ext=ErrCode: 11310; ErrMsg: the card contains images but no imagekey is passed in; , log_id=abc")
+    assert channel._outbound_is_retryable(err) is False
+    assert channel._outbound_is_retryable(RuntimeError("Feishu card update failed: code=230099, msg=offline rejection, log_id=offline")) is True
+    assert channel._outbound_is_retryable(RuntimeError("temporary network timeout")) is True
+
+
+@pytest.mark.asyncio
+async def test_send_does_not_retry_image_key_validation_errors(card_channel, monkeypatch):
+    card_channel._running_card_ids["source-1"] = "running-card"
+    card_channel._api_client.im.v1.message.patch.return_value = SimpleNamespace(
+        success=lambda: False,
+        code=230099,
+        msg="Failed to create card content, ext=ErrCode: 11310; ErrMsg: the card contains images but no imagekey is passed in",
+        get_log_id=lambda: "log-11310",
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr("app.channels.base.asyncio.sleep", sleep)
+
+    with pytest.raises(RuntimeError, match="11310"):
+        await card_channel.send(_plain_outbound("hello"), _max_retries=3)
+
+    assert card_channel._api_client.im.v1.message.patch.call_count == 1
+    sleep.assert_not_awaited()

@@ -157,6 +157,53 @@ FEISHU_MAX_CARDS_PER_REPLY = 10
 _CARD_TRUNCATION_MARKER = "\n\n... (truncated)"
 _CARD_CONTINUES_MARKER = "\n\n…"
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+# Markdown / HTML images without a Feishu image_key make interactive cards
+# fail with 230099 / 11310. Rewrite those to a link or alt text so the rest
+# of the reply still reaches the user.
+_MD_IMAGE = re.compile(r"""!\[([^\]]*)\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)""")
+_HTML_IMG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_FEISHU_IMAGE_KEY = re.compile(r"^img_[A-Za-z0-9_-]+$")
+
+
+def _looks_like_url(src: str) -> bool:
+    return "://" in src or src.startswith(("http:", "https:", "/", "www."))
+
+
+def _fallback_image_markup(alt: str, src: str) -> str:
+    label = alt.strip()
+    if _looks_like_url(src):
+        return f"[{label or src}]({src})"
+    return label or src
+
+
+def _rewrite_card_markdown_images(text: str) -> str:
+    """Keep Feishu image keys; replace other images with a link or alt text."""
+
+    def replace_md(match: re.Match[str]) -> str:
+        alt = match.group(1)
+        src = match.group(2).strip()
+        if src.startswith("<") and src.endswith(">"):
+            src = src[1:-1].strip()
+        if _FEISHU_IMAGE_KEY.match(src):
+            return match.group(0)
+        return _fallback_image_markup(alt, src)
+
+    def replace_html(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        src_match = re.search(r"""src\s*=\s*["']([^"']+)["']""", tag, re.IGNORECASE)
+        alt_match = re.search(r"""alt\s*=\s*["']([^"']*)["']""", tag, re.IGNORECASE)
+        src = src_match.group(1).strip() if src_match else ""
+        alt = alt_match.group(1).strip() if alt_match else ""
+        if src and _FEISHU_IMAGE_KEY.match(src):
+            return f"![{alt}]({src})"
+        if src:
+            return _fallback_image_markup(alt, src)
+        return alt
+
+    return _HTML_IMG.sub(replace_html, _MD_IMAGE.sub(replace_md, text))
+
+
 # Characters JSON escapes, measured after the second escape: ``"`` is ``\\\"``.
 _ESCAPED_CARD_CHAR_BYTES = {'"': 4, "\\": 4, "\b": 3, "\f": 3, "\n": 3, "\r": 3, "\t": 3}
 
@@ -659,6 +706,16 @@ class FeishuChannel(Channel):
             log_prefix="[Feishu]",
         )
 
+    def _outbound_is_retryable(self, exc: Exception) -> bool:
+        """Retry transient send failures, but not a card payload Feishu already rejected.
+
+        Error 11310 means the card contains an image without an image_key.
+        Retrying the same body cannot succeed; a later snapshot with a
+        different payload is a new send() call.
+        """
+        message = str(exc).lower()
+        return "11310" not in message and "no imagekey" not in message
+
     async def send_notification(self, *, target: str, text_markdown: str) -> None:
         """Send a static card to a bound user's open ID and await its ACK."""
         await self._send_notification_card(receive_id=target, receive_id_type="open_id", text_markdown=text_markdown)
@@ -994,12 +1051,15 @@ class FeishuChannel(Channel):
         """Build a Feishu interactive card with markdown content.
 
         Feishu's interactive card format natively renders markdown, including
-        headers, bold/italic, code blocks, lists, and links.
+        headers, bold/italic, code blocks, lists, and links. Images that are
+        not Feishu image keys are rewritten to a link or alt text so Feishu
+        does not reject the whole card (230099 / 11310).
         """
+        markdown = _rewrite_card_markdown_images(_LONE_SURROGATE.sub("�", text))
         card = {
             "config": {"wide_screen_mode": True, "update_multi": True},
             # Unpaired surrogates cannot be encoded as UTF-8.
-            "elements": [{"tag": "markdown", "content": _LONE_SURROGATE.sub("\ufffd", text)}],
+            "elements": [{"tag": "markdown", "content": markdown}],
         }
         # ASCII escapes would make each CJK character 6 bytes instead of 3.
         return json.dumps(card, ensure_ascii=False)
