@@ -35,7 +35,9 @@ a follow-up cannot request another automatic follow-up.
 An active Goal wakes only from its own `external_wait`, consuming one existing
 continuation allowance, once even after recovery. Other blockers, no-progress limits
 and hard stops remain effective. Goal replacement, clearing and thread deletion
-suppress pending work; a failed, cancelled or hard-stopped source Run cannot restart.
+suppress pending follow-ups. A failed, cancelled or hard-stopped source Run
+cannot restart its follow-up: the continuation is suppressed and already
+accepted items keep running. Panel or tool cancellation still stops those items.
 
 ## Authority, cancellation and recovery
 

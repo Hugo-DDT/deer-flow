@@ -291,19 +291,66 @@ async def test_followup_waits_for_an_actual_answer_without_a_goal(batch_host, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("status", "reason", "cancelled"), [("error", None, True), ("success", "token_capped", True), ("success", "loop_capped", True), ("success", "subagent_limit_capped", False)])
-async def test_source_completion_preserves_existing_hard_stop_policy(batch_host, status, reason, cancelled):
+async def test_accepted_batch_keeps_running_when_its_source_run_fails_later(batch_host):
+    """An accepted batch survives a later source-run failure (issue #8833).
+
+    The launching run can hit its step limit after batch_task_range has already
+    committed the batch. That failure must not cancel the items or record them
+    as "Cancelled by user". Only the follow-up becomes untrustworthy.
+    """
     from types import SimpleNamespace
 
-    from deerflow.config.subagent_batches_config import SubagentBatchesConfig
-    from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
-    from deerflow.subagents.batch_service import SubagentBatchService
-
     controller, batch, repo, _, state, _ = batch_host
-    state.subagent_batch_service = SubagentBatchService(repository=repo, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), cancel_continuation=controller.cancel)
+    accepted = await create(
+        repo,
+        [{"key": "started", "prompt": "Read the first chunk"}, {"key": "waiting", "prompt": "Read the second chunk"}],
+        batch_id="accepted-running",
+        user_id=batch["user_id"],
+        thread_id=batch["thread_id"],
+        run_id=batch["run_id"],
+        tool_call_id="accepted-call",
+        submission_key="accepted-running",
+        max_live_items=1,
+        max_running_items=1,
+        continuation=batch["continuation"],
+    )
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="item-worker", lease_seconds=120, limit=1)
+    started = next(item for item in claimed if item["batch_id"] == accepted["id"])
+    assert started["item_key"] == "started"
+    assert await repo.mark_item_running(started["id"], lease_owner="item-worker", now=now)
+
+    await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=batch["thread_id"], status="error", stop_reason="recursion_limit"))
+
+    current = await repo.get_batch(accepted["id"], user_id=batch["user_id"])
+    items = {item["item_key"]: item for item in await repo.list_items(accepted["id"], user_id=batch["user_id"])}
+    assert current["status"] == "running"
+    assert current["continuation_status"] == "suppressed"
+    assert items["started"]["status"] == "running"
+    assert items["waiting"]["status"] == "pending"
+    assert all(item["error"] != "Cancelled by user" and item["status"] != "cancelled" for item in items.values())
+    original = await repo.get_batch(batch["id"], user_id=batch["user_id"])
+    assert original["status"] != "cancelled"
+    assert original["continuation_status"] == "suppressed"
+    assert await controller.dispatch(batch) == {"status": "suppressed"}
+
+    cancelled = await state.subagent_batch_service.cancel_batch(batch_id=accepted["id"], user_id=batch["user_id"])
+    assert cancelled["status"] == "cancelled"
+    after = {item["item_key"]: item for item in await repo.list_items(accepted["id"], user_id=batch["user_id"])}
+    assert after["started"]["status"] == "cancelled" and after["started"]["error"] == "Cancelled by user"
+    assert after["waiting"]["status"] == "cancelled" and after["waiting"]["error"] == "Cancelled by user"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "reason", "suppressed"), [("error", None, True), ("success", "token_capped", True), ("success", "loop_capped", True), ("success", "subagent_limit_capped", False)])
+async def test_source_completion_suppresses_an_untrusted_followup(batch_host, status, reason, suppressed):
+    from types import SimpleNamespace
+
+    controller, batch, repo, _, _, _ = batch_host
     await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=batch["thread_id"], status=status, stop_reason=reason))
     current = await repo.get_batch(batch["id"], user_id=batch["user_id"])
-    assert (current["continuation_status"] == "cancelled") is cancelled
+    assert (current["continuation_status"] == "suppressed") is suppressed
+    assert current["status"] != "cancelled"
 
 
 @pytest.mark.asyncio
@@ -416,13 +463,13 @@ async def test_cancel_batch_tool_requires_runs_cancel_for_followups(batch_host, 
 
 
 @pytest.mark.asyncio
-async def test_scheduler_failure_does_not_skip_batch_cancellation(batch_host, caplog):
+async def test_scheduler_failure_does_not_skip_batch_followup_suppression(batch_host, caplog):
     """A scheduled-task store failure must not skip batch_continuations cleanup.
 
     `_run_completion_hook` awaits the scheduler first; an exception there used to
     leave the claimed follow-up of a loop_capped source run in `dispatching`
-    instead of being cancelled (issue #7969). The worker logs hook errors as
-    non-fatal, so cancellation must still run.
+    (issue #7969). The worker logs hook errors as non-fatal, so the follow-up
+    is still suppressed without cancelling the accepted batch.
     """
     from types import SimpleNamespace
 
@@ -444,7 +491,8 @@ async def test_scheduler_failure_does_not_skip_batch_cancellation(batch_host, ca
         await hook(SimpleNamespace(run_id=batch["run_id"], thread_id=batch["thread_id"], status="success", stop_reason="loop_capped"))
 
     current = await repo.get_batch(batch["id"], user_id=batch["user_id"])
-    assert current["continuation_status"] == "cancelled"
+    assert current["continuation_status"] == "suppressed"
+    assert current["status"] != "cancelled"
     warnings = [record for record in caplog.records if record.name == "app.gateway.deps" and record.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert warnings[0].getMessage() == f"Scheduled task completion hook failed for run {batch['run_id']} (non-fatal)"
@@ -452,7 +500,7 @@ async def test_scheduler_failure_does_not_skip_batch_cancellation(batch_host, ca
 
 
 @pytest.mark.asyncio
-async def test_batch_cancellation_failure_does_not_skip_remaining_batches(batch_host, monkeypatch, caplog):
+async def test_batch_suppression_failure_does_not_skip_remaining_batches(batch_host, monkeypatch, caplog):
     from types import SimpleNamespace
 
     controller, batch, repo, _, _, _ = batch_host
@@ -464,23 +512,23 @@ async def test_batch_cancellation_failure_does_not_skip_remaining_batches(batch_
         run_id=batch["run_id"],
         continuation=batch["continuation"],
     )
-    cancel_batch = repo.cancel_batch
+    suppress_batch_continuation = repo.suppress_batch_continuation
     failed_id = None
 
-    async def fail_first_cancel(batch_id, *, user_id):
+    async def fail_first_suppress(batch_id):
         nonlocal failed_id
         if failed_id is None:
             failed_id = batch_id
             raise OSError("batch store unavailable")
-        return await cancel_batch(batch_id, user_id=user_id)
+        return await suppress_batch_continuation(batch_id)
 
-    monkeypatch.setattr(repo, "cancel_batch", fail_first_cancel)
+    monkeypatch.setattr(repo, "suppress_batch_continuation", fail_first_suppress)
     with caplog.at_level(logging.WARNING, logger="app.subagent_batches.continuation"):
         await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=batch["thread_id"], status="success", stop_reason="loop_capped"))
 
     statuses = {batch_id: (await repo.get_batch(batch_id, user_id=batch["user_id"]))["continuation_status"] for batch_id in (batch["id"], other["id"])}
     assert statuses[failed_id] in ("pending", "dispatching")
-    assert list(statuses.values()).count("cancelled") == 1
+    assert list(statuses.values()).count("suppressed") == 1
     assert [entry for entry in caplog.record_tuples if entry[0] == "app.subagent_batches.continuation"] == [
-        ("app.subagent_batches.continuation", logging.WARNING, f"Batch {failed_id} cancellation failed for run {batch['run_id']} (non-fatal)")
+        ("app.subagent_batches.continuation", logging.WARNING, f"Batch {failed_id} continuation suppression failed for run {batch['run_id']} (non-fatal)")
     ]

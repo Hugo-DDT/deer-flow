@@ -87,7 +87,7 @@ class BatchContinuations:
                     return None if not (goal.get("last_evaluation") or {}).get("stand_down_reason") else {"status": "suppressed"}
                 goal_wakeup = expected_goal
             public = await self.app.state.subagent_batch_repo.get_batch(batch["id"], user_id=batch["user_id"])
-            if public is None or public.get("continuation_status") == "cancelled" or public["status"] == "cancelled":
+            if public is None or public.get("continuation_status") in ("cancelled", "suppressed") or public["status"] == "cancelled":
                 return {"status": "suppressed"}
             if public["status"] not in ("completed", "failed"):
                 return None
@@ -138,11 +138,13 @@ class BatchContinuations:
             return
         if record.status == "success" and record.stop_reason not in GOAL_RUN_HARD_STOP_REASONS:
             return
+        # The batch was already accepted. A later source failure makes its
+        # follow-up untrustworthy; it is not a request to cancel the items.
         for batch in await self.app.state.subagent_batch_repo.list_continuation_batches_for_run(record.run_id):
             try:
-                await self.app.state.subagent_batch_service.cancel_batch(batch_id=batch["id"], user_id=batch["user_id"])
+                await self.app.state.subagent_batch_repo.suppress_batch_continuation(batch["id"])
             except Exception:
-                logger.warning("Batch %s cancellation failed for run %s (non-fatal)", batch["id"], record.run_id, exc_info=True)
+                logger.warning("Batch %s continuation suppression failed for run %s (non-fatal)", batch["id"], record.run_id, exc_info=True)
         goal = await read_thread_goal(self.app.state.checkpointer, record.thread_id)
         if goal and goal.get("status") == "active" and goal.get("created_at"):
             await self.app.state.subagent_batch_repo.suppress_thread_continuations(record.thread_id, goal_created_at=goal["created_at"])

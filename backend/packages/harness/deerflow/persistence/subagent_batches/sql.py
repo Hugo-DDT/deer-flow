@@ -526,8 +526,15 @@ class SubagentBatchRepository:
 
     async def suppress_thread_continuations(self, thread_id: str, *, goal_created_at: str | None = None) -> None:
         """Called while the host owns the thread's Goal/deletion operation."""
+        await self._suppress_pending_continuations(SubagentBatchRow.thread_id == thread_id, goal_created_at=goal_created_at)
+
+    async def suppress_batch_continuation(self, batch_id: str) -> None:
+        """Drop one untrusted follow-up without cancelling its accepted items."""
+        await self._suppress_pending_continuations(SubagentBatchRow.id == batch_id)
+
+    async def _suppress_pending_continuations(self, *filters, goal_created_at: str | None = None) -> None:
         async with self._sf() as session:
-            batches = select(SubagentBatchRow.id).where(SubagentBatchRow.thread_id == thread_id, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
+            batches = select(SubagentBatchRow.id).where(*filters, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
             if goal_created_at is not None:
                 batches = batches.where(SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at, SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
             # Match claim/cancel lock order: batch first, then execution fence.
